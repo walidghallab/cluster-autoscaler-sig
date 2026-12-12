@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"sort"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -102,11 +104,11 @@ func buildPodTemplateFromPod(pod *corev1.Pod) *corev1.PodTemplateSpec {
 // GetSupportedScalableObjectResolvers returns the default ScalableObjectResolvers
 func GetSupportedScalableObjectResolvers(client *cbclient.CapacityBufferClient) []ScalableObjectTemplateResolver {
 	return []ScalableObjectTemplateResolver{
-		&deployment{scalableObjectTemplateResolver{client: client, kind: DeploymentKind, apiGroup: ApiGroupApps}},
-		&replicaSet{scalableObjectTemplateResolver{client: client, kind: ReplicaSetKind, apiGroup: ApiGroupApps}},
-		&statefulSet{scalableObjectTemplateResolver{client: client, kind: StatefulSetKind, apiGroup: ApiGroupApps}},
-		&replicationController{scalableObjectTemplateResolver{client: client, kind: ReplicationControllerKind, apiGroup: ApiGroupCore}},
-		&job{scalableObjectTemplateResolver{client: client, kind: JobKind, apiGroup: ApiGroupBatch}},
+		&deployment{scalableObjectTemplateResolver{client: client, gvk: appsv1.SchemeGroupVersion.WithKind(DeploymentKind)}},
+		&replicaSet{scalableObjectTemplateResolver{client: client, gvk: appsv1.SchemeGroupVersion.WithKind(ReplicaSetKind)}},
+		&statefulSet{scalableObjectTemplateResolver{client: client, gvk: appsv1.SchemeGroupVersion.WithKind(StatefulSetKind)}},
+		&replicationController{scalableObjectTemplateResolver{client: client, gvk: corev1.SchemeGroupVersion.WithKind(ReplicationControllerKind)}},
+		&job{scalableObjectTemplateResolver{client: client, gvk: batchv1.SchemeGroupVersion.WithKind(JobKind)}},
 	}
 }
 
@@ -117,19 +119,35 @@ type ScalableObjectTemplateResolver interface {
 }
 
 type scalableObjectTemplateResolver struct {
-	client   *cbclient.CapacityBufferClient
-	kind     string
-	apiGroup string
+	client *cbclient.CapacityBufferClient
+	gvk    schema.GroupVersionKind
 }
 
 // GetResolverKey returns a string that distinguishes the resolver by api group and king
 func (s *scalableObjectTemplateResolver) GetResolverKey() string {
-	return GetResolverKey(s.apiGroup, s.kind)
+	return GetResolverKey(s.gvk.Group, s.gvk.Kind)
 }
 
 // GetResolverKey returns the key of a resolver given the api group and kind
 func GetResolverKey(apiGroup, kind string) string {
 	return fmt.Sprintf("%v-%v", apiGroup, kind)
+}
+
+// setControllerOwnerReference sets a controller OwnerReference to the workload on the pod template,
+// so that admission webhooks that resolve the owning workload of a pod through its controller
+// OwnerReference (such as the VerticalPodAutoscaler admission controller) handle pods resolved from
+// the template (e.g. by a server-side dry-run) like the workload's pods. BlockOwnerDeletion is left
+// unset, so the OwnerReferencesPermissionEnforcement admission plugin doesn't require permission to
+// update the workload's finalizers. The GVK is taken from the resolver because objects returned by
+// listers have no TypeMeta.
+func (s *scalableObjectTemplateResolver) setControllerOwnerReference(template *corev1.PodTemplateSpec, owner metav1.Object) {
+	template.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: s.gvk.GroupVersion().String(),
+		Kind:       s.gvk.Kind,
+		Name:       owner.GetName(),
+		UID:        owner.GetUID(),
+		Controller: new(true),
+	}}
 }
 
 type deployment struct{ scalableObjectTemplateResolver }
@@ -140,7 +158,9 @@ func (s *deployment) GetTemplateAndReplicas(namespace, name string) (*corev1.Pod
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	return obj.Spec.Template.DeepCopy(), obj.Spec.Replicas, nil
+	template := obj.Spec.Template.DeepCopy()
+	s.setControllerOwnerReference(template, obj)
+	return template, obj.Spec.Replicas, nil
 }
 
 type replicaSet struct{ scalableObjectTemplateResolver }
@@ -151,7 +171,9 @@ func (s *replicaSet) GetTemplateAndReplicas(namespace, name string) (*corev1.Pod
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	return obj.Spec.Template.DeepCopy(), obj.Spec.Replicas, nil
+	template := obj.Spec.Template.DeepCopy()
+	s.setControllerOwnerReference(template, obj)
+	return template, obj.Spec.Replicas, nil
 }
 
 type statefulSet struct{ scalableObjectTemplateResolver }
@@ -162,7 +184,9 @@ func (s *statefulSet) GetTemplateAndReplicas(namespace, name string) (*corev1.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	return obj.Spec.Template.DeepCopy(), obj.Spec.Replicas, nil
+	template := obj.Spec.Template.DeepCopy()
+	s.setControllerOwnerReference(template, obj)
+	return template, obj.Spec.Replicas, nil
 }
 
 type replicationController struct{ scalableObjectTemplateResolver }
@@ -173,7 +197,12 @@ func (s *replicationController) GetTemplateAndReplicas(namespace, name string) (
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	return obj.Spec.Template.DeepCopy(), obj.Spec.Replicas, nil
+	if obj.Spec.Template == nil {
+		return nil, nil, fmt.Errorf("ReplicationController %s/%s has no pod template", namespace, name)
+	}
+	template := obj.Spec.Template.DeepCopy()
+	s.setControllerOwnerReference(template, obj)
+	return template, obj.Spec.Replicas, nil
 }
 
 type job struct{ scalableObjectTemplateResolver }
@@ -184,5 +213,7 @@ func (s *job) GetTemplateAndReplicas(namespace, name string) (*corev1.PodTemplat
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	return obj.Spec.Template.DeepCopy(), obj.Spec.Parallelism, nil
+	template := obj.Spec.Template.DeepCopy()
+	s.setControllerOwnerReference(template, obj)
+	return template, obj.Spec.Parallelism, nil
 }
