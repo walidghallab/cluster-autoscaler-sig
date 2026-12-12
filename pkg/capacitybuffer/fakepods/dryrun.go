@@ -39,6 +39,10 @@ func NewDryRunResolver(client kubernetes.Interface) *DryRunResolver {
 	}
 }
 
+// RunsAdmission returns true: pods are resolved with a server-side dry-run create request, which
+// goes through the same admission chain as pods created by workload controllers.
+func (r *DryRunResolver) RunsAdmission() bool { return true }
+
 // Resolve builds a Pod based on the provided template.
 //
 // It performs a dry-run create request to the API server, so the Pod goes through

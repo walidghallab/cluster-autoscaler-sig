@@ -182,7 +182,9 @@ var _ = Describe("CapacityBuffer Controller", func() {
 
 		AfterEach(func() {
 			By("cleaning up test resources")
+			_ = k8sClient.CoreV1().Pods(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
 			_ = k8sClient.AppsV1().Deployments(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+			_ = k8sClient.AppsV1().StatefulSets(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
 			_ = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
 		})
 
@@ -243,6 +245,106 @@ var _ = Describe("CapacityBuffer Controller", func() {
 				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "b1", metav1.GetOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(b.Status.Replicas).To(Equal(new(int32(4))))
+			}).Should(Succeed())
+		})
+
+		It("should resolve StatefulSet from its pod template and omit volumeClaimTemplates even when a live pod exists", func() {
+			By("creating a StatefulSet with an RWOP volumeClaimTemplate")
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "my-sts",
+					Namespace: namespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas:    new(int32(3)),
+					ServiceName: "my-sts",
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": "my-sts"},
+					},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{"app": "my-sts"},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{
+								Name:         "c",
+								Image:        "new-image",
+								VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+							}},
+						},
+					},
+					VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+						ObjectMeta: metav1.ObjectMeta{Name: "data"},
+						Spec: corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
+							Resources: corev1.VolumeResourceRequirements{
+								Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+							},
+						},
+					}},
+				},
+			}
+			_, err := k8sClient.AppsV1().StatefulSets(namespace).Create(ctx, sts, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("creating a live pod with a per-pod PVC claim and older image")
+			livePod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "my-sts-0",
+					Namespace: namespace,
+					Labels: map[string]string{
+						"app":                          "my-sts",
+						appsv1.StatefulSetPodNameLabel: "my-sts-0",
+					},
+				},
+				Spec: corev1.PodSpec{
+					NodeName: "node-1",
+					Volumes: []corev1.Volume{{
+						Name: "data",
+						VolumeSource: corev1.VolumeSource{
+							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-my-sts-0"},
+						},
+					}},
+					Containers: []corev1.Container{{
+						Name:         "c",
+						Image:        "old-image",
+						VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
+					}},
+				},
+			}
+			_, err = k8sClient.CoreV1().Pods(namespace).Create(ctx, livePod, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("creating a buffer referencing the StatefulSet")
+			buf := testutil.NewBuffer(
+				testutil.WithName("b-sts"),
+				testutil.WithNamespace[*v1beta1.CapacityBuffer](namespace),
+				testutil.WithScalableRef("apps", "StatefulSet", "my-sts"),
+				testutil.WithReplicas(2),
+				testutil.WithActiveProvisioningStrategy(),
+			)
+			_, err = buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Create(ctx, buf, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("verifying the managed PodTemplate uses the StatefulSet template and omits PVC/ephemeral volumes and mounts")
+			Eventually(func(g Gomega) {
+				b, err := buffersClient.AutoscalingV1beta1().CapacityBuffers(namespace).Get(ctx, "b-sts", metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(b.Status.Conditions, cbapi.ReadyForProvisioningCondition)).To(BeTrue())
+				g.Expect(b.Status.PodTemplateRef).NotTo(BeNil())
+				g.Expect(b.Status.Replicas).To(Equal(new(int32(2))))
+
+				pt, err := k8sClient.CoreV1().PodTemplates(namespace).Get(ctx, b.Status.PodTemplateRef.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(pt.Template.Labels).NotTo(HaveKey(appsv1.StatefulSetPodNameLabel))
+				g.Expect(pt.Template.Spec.NodeName).To(BeEmpty())
+				for _, v := range pt.Template.Spec.Volumes {
+					g.Expect(v.PersistentVolumeClaim).To(BeNil())
+					g.Expect(v.Ephemeral).To(BeNil())
+				}
+				g.Expect(pt.Template.Spec.Containers).To(HaveLen(1))
+				g.Expect(pt.Template.Spec.Containers[0].Image).To(Equal("new-image"))
+				g.Expect(pt.Template.Spec.Containers[0].VolumeMounts).To(BeEmpty())
 			}).Should(Succeed())
 		})
 	})

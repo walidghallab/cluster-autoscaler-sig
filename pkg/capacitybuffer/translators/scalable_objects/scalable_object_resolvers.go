@@ -18,6 +18,8 @@ package scalableobject
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -184,9 +186,44 @@ func (s *statefulSet) GetTemplateAndReplicas(namespace, name string) (*corev1.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get Deployment: %w", err)
 	}
-	template := obj.Spec.Template.DeepCopy()
+	template := podTemplateForStatefulSet(obj)
 	s.setControllerOwnerReference(template, obj)
 	return template, obj.Spec.Replicas, nil
+}
+
+// podTemplateForStatefulSet returns a copy of the StatefulSet's pod template that is valid as a
+// standalone Pod, like the pods the StatefulSet controller creates from it:
+//   - hostname and subdomain are cleared. The controller sets them for every pod, so StatefulSet
+//     validation doesn't validate the template's values.
+//   - every volumeClaimTemplate is added as a generic ephemeral volume named after the claim template,
+//     replacing a pod template volume with the same name, like the controller does with the claims it
+//     creates. Otherwise volumeMounts and volumeDevices that refer to claim templates are dangling and
+//     the Pod fails validation. Ephemeral volumes also let admission webhooks see the requested storage.
+//
+// Callers must not keep these ephemeral volumes in specs of fake pods: the ephemeral volume
+// controller never creates claims for fake pods, so they could never be scheduled.
+func podTemplateForStatefulSet(sts *appsv1.StatefulSet) *corev1.PodTemplateSpec {
+	template := sts.Spec.Template.DeepCopy()
+	template.Spec.Hostname = ""
+	template.Spec.Subdomain = ""
+	for _, claimTemplate := range sts.Spec.VolumeClaimTemplates {
+		volume := corev1.Volume{
+			Name: claimTemplate.Name,
+			VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{
+				VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+					// Claim template metadata may only contain labels and annotations.
+					ObjectMeta: metav1.ObjectMeta{Labels: maps.Clone(claimTemplate.Labels), Annotations: maps.Clone(claimTemplate.Annotations)},
+					Spec:       *claimTemplate.Spec.DeepCopy(),
+				},
+			}},
+		}
+		if i := slices.IndexFunc(template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == claimTemplate.Name }); i >= 0 {
+			template.Spec.Volumes[i] = volume
+		} else {
+			template.Spec.Volumes = append(template.Spec.Volumes, volume)
+		}
+	}
+	return template
 }
 
 type replicationController struct{ scalableObjectTemplateResolver }

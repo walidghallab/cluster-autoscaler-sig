@@ -27,3 +27,16 @@ type Resolver interface {
 	// Resolve resolves a pod based on the provided template.
 	Resolve(ctx context.Context, namespace string, template *corev1.PodTemplateSpec) (*corev1.Pod, error)
 }
+
+// admissionRunner is implemented by resolvers that report whether they run pods through API server admission.
+type admissionRunner interface {
+	RunsAdmission() bool
+}
+
+// RunsAdmission reports whether the resolver runs pods through API server admission (defaulting, and
+// mutating and validating admission webhooks), so that resolved pods reflect admission-time mutations
+// like pods created by workload controllers. Resolvers report it by implementing RunsAdmission() bool.
+func RunsAdmission(r Resolver) bool {
+	a, ok := r.(admissionRunner)
+	return ok && a.RunsAdmission()
+}
